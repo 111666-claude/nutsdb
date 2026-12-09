@@ -46,20 +46,21 @@ func getMergeHintPath(dir string, seq int) string {
 }
 
 // parseMergeSeq extracts the sequence number of a merge file name such as
-// "merge_3", "merge_3.dat" or "merge_3.hint". Only a known file suffix may
-// follow the sequence, and only plain non-negative decimal sequences are
-// accepted: a negative sequence would make GetMergeFileID underflow int64 and
-// wrap around to a positive (user) file ID, and a stray name such as
+// "merge_3", "merge_3.dat", "merge_3.hint" or "merge_3.jrn". Only a known file
+// suffix may follow the sequence, and only plain non-negative decimal sequences
+// are accepted: a negative sequence would make GetMergeFileID underflow int64
+// and wrap around to a positive (user) file ID, and a stray name such as
 // "merge_0.bak.dat" must not be mistaken for a merge file of sequence 0.
 func parseMergeSeq(name string) (int, bool) {
 	if !strings.HasPrefix(name, mergeFilePrefix()) {
 		return 0, false
 	}
 	suffix := strings.TrimPrefix(name, mergeFilePrefix())
-	if trimmed := strings.TrimSuffix(suffix, DataSuffix); trimmed != suffix {
-		suffix = trimmed
-	} else {
-		suffix = strings.TrimSuffix(suffix, HintSuffix)
+	for _, known := range []string{DataSuffix, HintSuffix, mergeJournalSuffix} {
+		if trimmed := strings.TrimSuffix(suffix, known); trimmed != suffix {
+			suffix = trimmed
+			break
+		}
 	}
 	if suffix == "" {
 		return 0, false
@@ -136,7 +137,9 @@ func purgeMergeFilesWithHook(dir string, keep map[int64]struct{}, beforeRemove f
 			continue
 		}
 
-		if !strings.HasSuffix(name, DataSuffix) && !strings.HasSuffix(name, HintSuffix) {
+		if !strings.HasSuffix(name, DataSuffix) &&
+			!strings.HasSuffix(name, HintSuffix) &&
+			!strings.HasSuffix(name, mergeJournalSuffix) {
 			continue
 		}
 

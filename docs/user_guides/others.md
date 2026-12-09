@@ -37,6 +37,70 @@ if err != nil {
 
 Notice: the `HintBPTSparseIdxMode` mode does not support the merge operation of the current version.
 
+## Budgeted, cancellable and resumable merge tasks
+
+`db.Merge()` runs a whole compaction synchronously. For large datasets that can
+take a long time, cannot be interrupted without losing the work already done,
+and does not report how far along it is. The merge task API addresses all three
+points while keeping the same correctness guarantees:
+
+- **Budgeted**: bound a single run with a `TimeBudget`. When the budget is
+  exhausted the task stops at a durable segment boundary.
+- **Cancellable**: canceling the task's `context.Context` pauses it at the next
+  segment boundary. Nothing already written is discarded. Database shutdown
+  aborts the run instead and removes partial outputs, leaving the original
+  data files untouched.
+- **Resumable**: a paused task is persisted in a task manifest plus merge
+  output files. `ResumeMergeTask` reopens those outputs and continues from the
+  first unprocessed segment, so entries are never rewritten twice and progress
+  counters never double-count.
+- **Streaming and bounded in memory**: rewritten entries go straight to the
+  output files; no per-entry state is retained, so extra memory stays flat as
+  the dataset grows.
+- **Observable**: `MergeProgress` reports processed segments/bytes, scanned,
+  written and skipped entry counts, and the current task state.
+
+A checkpoint is always taken at a source-segment boundary, which keeps every
+paused state internally consistent.
+
+```go
+cfg := nutsdb.MergeTaskConfig{
+    TimeBudget:       30 * time.Second,
+    ProgressInterval: time.Second,
+    ProgressFunc: func(p nutsdb.MergeProgress) {
+        log.Printf("merge %.0f%% done (%d/%d segments)",
+            p.Fraction()*100, p.DoneSegments, p.TotalSegments)
+    },
+}
+
+ctx, cancel := context.WithCancel(context.Background())
+defer cancel()
+
+task, err := db.StartMergeTask(ctx, cfg)
+if err != nil {
+    // ErrIsMerging: another merge is already running.
+    return err
+}
+
+if err := task.Wait(); errors.Is(err, nutsdb.ErrMergeTaskPaused) {
+    // Budget exhausted or context canceled. Resume later, possibly across
+    // process restarts; the paused state lives on disk.
+    resumed, err := db.ResumeMergeTask(context.Background(), cfg)
+    if err != nil {
+        return err
+    }
+    if err := resumed.Wait(); err != nil {
+        return err
+    }
+} else if err != nil {
+    return err
+}
+```
+
+`db.HasPausedMergeTask()` reports whether a paused task is waiting to be
+resumed. The merge task uses the same negative-FileID merge output format and
+hint files as Merge V2, so reads of older snapshots keep working unchanged.
+
 ## Database backup
 
 NutsDB is easy to backup. You can use the `db.Backup()` function at given dir, call this function from a read-only transaction, and it will perform a hot backup and not block your other database reads and writes.

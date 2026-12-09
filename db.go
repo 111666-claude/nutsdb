@@ -75,6 +75,11 @@ type (
 		hintKeyAndRAMIdxModeLru *utils.LRUCache // lru cache for HintKeyAndRAMIdxMode
 		snowflakeMgr            *SnowflakeManager
 		watchMgr                *watchManager
+
+		// pausedTaskMergeFiles lists merge outputs of a paused resumable merge
+		// task. They stay on disk for resume but must not participate in index
+		// rebuild until the task commits.
+		pausedTaskMergeFiles map[int64]struct{}
 	}
 )
 
@@ -146,6 +151,15 @@ func open(opt Options) (*DB, error) {
 	if err := db.recoverMergeManifest(); err != nil {
 		return nil, fmt.Errorf("recover merge manifest: %w", err)
 	}
+
+	// Resolve a resumable merge task. Paused task outputs are excluded from
+	// index rebuild until the task commits, so they cannot duplicate list
+	// entries or shadow source segments.
+	skipMergeFiles, err := db.recoverMergeTaskState()
+	if err != nil {
+		return nil, fmt.Errorf("recover merge task state: %w", err)
+	}
+	db.pausedTaskMergeFiles = skipMergeFiles
 
 	if err := db.buildIndexes(); err != nil {
 		if db.ActiveFile != nil && db.ActiveFile.rwManager != nil {
@@ -1443,6 +1457,21 @@ func (db *DB) buildIndexes() (err error) {
 	)
 
 	maxFileID, dataFileIds = db.getMaxFileIDAndFileIDs()
+
+	// Exclude outputs of a paused resumable merge task: they are resumed and
+	// committed by a later StartMergeTask/ResumeMergeTask run, and replaying
+	// them now would duplicate non-idempotent collection entries against the
+	// source segments they will replace.
+	if len(db.pausedTaskMergeFiles) > 0 {
+		filtered := dataFileIds[:0]
+		for _, fid := range dataFileIds {
+			if _, skip := db.pausedTaskMergeFiles[fid]; skip {
+				continue
+			}
+			filtered = append(filtered, fid)
+		}
+		dataFileIds = filtered
+	}
 
 	// init db.ActiveFile
 	db.MaxFileID = maxFileID

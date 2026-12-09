@@ -449,11 +449,16 @@ type mergeWorker struct {
 	statusManager *StatusManager
 
 	mergeReqCh chan chan error
+	taskReqCh  chan *mergeTaskRequest
 	isMerging  atomic.Bool
 
 	ticker *time.Ticker
 
 	config MergeConfig
+
+	// activeTask is the handle of the currently running resumable task, if any.
+	// Only touched by the worker goroutine and via atomic progress reads.
+	activeTask *mergeTaskHandle
 }
 
 type MergeConfig struct {
@@ -473,6 +478,7 @@ func newMergeWorker(db *DB, sm *StatusManager, config MergeConfig) *mergeWorker 
 		db:            db,
 		statusManager: sm,
 		mergeReqCh:    make(chan chan error),
+		taskReqCh:     make(chan *mergeTaskRequest),
 		config:        config,
 	}
 }
@@ -560,6 +566,17 @@ func (mw *mergeWorker) run(ctx context.Context) {
 				mw.ticker.Reset(mw.config.MergeInterval)
 			}
 
+		case req := <-mw.taskReqCh:
+			select {
+			case <-ctx.Done():
+				req.task.finish(ErrDBClosed)
+				return
+			default:
+			}
+
+			err := mw.performTask(req)
+			req.task.finish(err)
+
 		case <-mw.ticker.C:
 			select {
 			case <-ctx.Done():
@@ -588,6 +605,62 @@ func (mw *mergeWorker) performMerge() error {
 	return mw.db.merge()
 }
 
+// performTask runs one budgeted merge task run and maps terminal errors onto
+// the task handle's state. It shares the single isMerging flag with regular
+// merges so only one merge operation of either kind runs at a time.
+func (mw *mergeWorker) performTask(req *mergeTaskRequest) error {
+	if mw.statusManager.isClosingOrClosed() {
+		return ErrDBClosed
+	}
+	if ctx := mw.lifecycle.Context(); ctx != nil && ctx.Err() != nil {
+		return ErrDBClosed
+	}
+
+	if !mw.isMerging.CompareAndSwap(false, true) {
+		return ErrIsMerging
+	}
+	defer mw.isMerging.Store(false)
+
+	mw.activeTask = req.task
+	defer func() { mw.activeTask = nil }()
+
+	_, err := mw.db.runMergeTask(req.ctx, req.cfg, req.resume)
+	// Preserve the engine's last full progress snapshot (counters, segment
+	// counts) and only update the terminal state: republishing a bare state
+	// here would zero the monotonic counters the handle exposes.
+	finalState := MergeTaskStateCompleted
+	switch {
+	case err == nil:
+	case errors.Is(err, ErrMergeTaskPaused):
+		finalState = MergeTaskStatePaused
+	case errors.Is(err, ErrMergeTaskAborted):
+		finalState = MergeTaskStateAborted
+	default:
+		finalState = MergeTaskStateAborted
+	}
+	snap := req.task.progress.load()
+	snap.State = finalState
+	mw.publishTaskProgress(snap)
+	return err
+}
+
+// publishTaskProgress updates the public task handle when one is active.
+func (mw *mergeWorker) publishTaskProgress(p MergeProgress) {
+	if mw.activeTask != nil {
+		mw.activeTask.progress.store(p)
+	}
+}
+
+// activeTaskProgress returns the live progress of the running task, or the
+// zero value when none is active. Used by tests to trigger deterministic
+// boundary cancellation.
+func (mw *mergeWorker) activeTaskProgress() MergeProgress {
+	if mw.activeTask != nil {
+		return mw.activeTask.progress.load()
+	}
+	return MergeProgress{}
+}
+
 func (mw *mergeWorker) SetMergeInterval(interval time.Duration) {
 	mw.config.MergeInterval = interval
 
@@ -606,4 +679,96 @@ func (mw *mergeWorker) SetMergeInterval(interval time.Duration) {
 
 func (mw *mergeWorker) GetMergeInterval() time.Duration {
 	return mw.config.MergeInterval
+}
+
+// StartMergeTask starts a budgeted, cancellable and resumable merge task. The
+// returned handle resolves when the run completes, pauses at a durable
+// checkpoint (ErrMergeTaskPaused) or fails. A paused run is resumed with
+// ResumeMergeTask. The context controls only user cancellation: canceling it
+// pauses the task at the next segment boundary and keeps all outputs; database
+// shutdown aborts the run instead.
+func (db *DB) StartMergeTask(ctx context.Context, cfg MergeTaskConfig) (MergeTask, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	mw := db.mergeWorker
+	if mw.statusManager.isClosingOrClosed() {
+		return nil, ErrDBClosed
+	}
+	if mw.isMerging.Load() {
+		return nil, ErrIsMerging
+	}
+	lifecycleCtx := mw.lifecycle.Context()
+	if lifecycleCtx == nil {
+		return nil, ErrDBClosed
+	}
+
+	task := newMergeTaskHandle()
+	task.progress.store(MergeProgress{State: MergeTaskStateRunning})
+	req := &mergeTaskRequest{
+		ctx:  ctx,
+		cfg:  cfg,
+		task: task,
+	}
+
+	select {
+	case mw.taskReqCh <- req:
+	case <-lifecycleCtx.Done():
+		return nil, ErrDBClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return task, nil
+}
+
+// ResumeMergeTask continues the paused merge task found in the database
+// directory. It returns ErrNoPausedMergeTask when nothing is paused. The same
+// budget and cancellation rules as StartMergeTask apply.
+func (db *DB) ResumeMergeTask(ctx context.Context, cfg MergeTaskConfig) (MergeTask, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	mw := db.mergeWorker
+	if mw.statusManager.isClosingOrClosed() {
+		return nil, ErrDBClosed
+	}
+	if mw.isMerging.Load() {
+		return nil, ErrIsMerging
+	}
+	manifest, err := loadMergeTaskManifest(db.opt.Dir)
+	if err != nil {
+		return nil, err
+	}
+	if manifest == nil || manifest.Status != mergeTaskStatusPaused {
+		return nil, ErrNoPausedMergeTask
+	}
+	lifecycleCtx := mw.lifecycle.Context()
+	if lifecycleCtx == nil {
+		return nil, ErrDBClosed
+	}
+
+	task := newMergeTaskHandle()
+	task.progress.store(MergeProgress{State: MergeTaskStateRunning})
+	req := &mergeTaskRequest{
+		ctx:    ctx,
+		cfg:    cfg,
+		resume: manifest,
+		task:   task,
+	}
+
+	select {
+	case mw.taskReqCh <- req:
+	case <-lifecycleCtx.Done():
+		return nil, ErrDBClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return task, nil
+}
+
+// HasPausedMergeTask reports whether a paused merge task exists on disk and
+// can be resumed with ResumeMergeTask.
+func (db *DB) HasPausedMergeTask() bool {
+	manifest, err := loadMergeTaskManifest(db.opt.Dir)
+	return err == nil && manifest != nil && manifest.Status == mergeTaskStatusPaused
 }
