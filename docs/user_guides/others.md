@@ -94,3 +94,67 @@ fmt.Println("entry.Value", string(entry.Value)) // entry.Value val1
 ```
 
 In memory mode, there are some non-memory mode APIs that have not yet been implemented. If you need, you can submit an issue and explain your request.
+## Generation Switch (atomic multi-bucket upgrade)
+
+When an upgrade touches several buckets, writing them one by one can leave a
+database where some buckets belong to the old layout and others to the new
+one. The generation-switch API builds a **complete new generation** in a
+private `generations/<id>/` directory, checkpoints progress per bucket, and
+publishes a single atomic generation pointer when every bucket is ready.
+Until that pointer is published the live database keeps serving the complete
+old generation; after the switch the same `*DB` handle (and every reopen of
+the data directory) serves the complete new generation.
+
+```go
+// Snapshot every BTree key-value bucket into gen-1 and atomically switch.
+err := db.SwitchGeneration(ctx, nutsdb.GenerationSwitchConfig{
+    BatchSize: 2048, // keys per builder transaction (default 2048)
+    ProgressFunc: func(p nutsdb.GenerationProgress) {
+        log.Printf("generation %s: buckets %d/%d, keys %d",
+            p.GenerationID, p.DoneBuckets, p.TotalBuckets, p.DoneKeys)
+    },
+})
+```
+
+The switch is cancellable and resumable. Canceling `ctx` at a checkpoint stops
+the build and returns an error wrapping `nutsdb.ErrGenerationSwitchCanceled`;
+the durable per-bucket checkpoint stays on disk. The old generation remains
+fully readable on the same handle and after restarting the process. Continue
+from the stable checkpoint with `ResumeGenerationSwitch` (calling
+`SwitchGeneration` again also continues a checkpointed run):
+
+```go
+if errors.Is(err, nutsdb.ErrGenerationSwitchCanceled) {
+    // ...later, possibly after db.Close() + nutsdb.Open(...)...
+    err = db.ResumeGenerationSwitch(context.Background(), nutsdb.GenerationSwitchConfig{})
+}
+```
+
+A cancelable async handle is also available:
+
+```go
+task, err := db.StartGenerationSwitch(nutsdb.GenerationSwitchConfig{})
+if err != nil { ... }
+go func() {
+    <-stop // e.g. signal handler or timeout
+    task.Cancel()
+}()
+if err := task.Wait(); errors.Is(err, nutsdb.ErrGenerationSwitchCanceled) {
+    // task.State() == nutsdb.GenerationStatePaused; resume later.
+}
+```
+
+Other lifecycle operations:
+
+```go
+st, _ := db.GenerationSwitchStatus() // idle | building | committed, per-bucket checkpoints
+_ = db.AbortGenerationSwitch()       // discard a paused switch and its staging generation
+_ = db.CurrentGenerationID()        // "gen-0" for the original directory, else "gen-<n>"
+```
+
+An optional `Transform` upgrades values (or drops keys) while the new
+generation is built; with a nil transform the new generation is logically
+identical to the committed state (latest overwrite wins, deleted keys are
+absent). The switch covers BTree key-value buckets; bucket reads, prefix
+iterators, transaction errors and ordinary restart recovery are unchanged for
+databases that never use a generation switch.

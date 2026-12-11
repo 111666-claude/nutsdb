@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -75,6 +76,26 @@ type (
 		hintKeyAndRAMIdxModeLru *utils.LRUCache // lru cache for HintKeyAndRAMIdxMode
 		snowflakeMgr            *SnowflakeManager
 		watchMgr                *watchManager
+
+		// generationBaseDir is the coordinator root that owns
+		// generation_switch.json and the generations/ directory. It equals
+		// opt.Dir when the DB was opened at the original directory, and the
+		// parent root when Open resolved a committed generation pointer into
+		// generations/<id>.
+		generationBaseDir string
+
+		// generationSwitching is set during the brief engine handoff that
+		// activates a committed generation. New transactions are rejected
+		// while the engine is torn down and reinitialized at the new
+		// generation directory.
+		generationSwitching atomic.Bool
+
+		// generationActiveID is the id of the generation this handle serves
+		// ("gen-0" for the original directory).
+		generationActiveID atomic.Pointer[string]
+
+		// generationSwitchMu serializes generation-switch runs on this handle.
+		generationSwitchMu sync.Mutex
 	}
 )
 
@@ -101,15 +122,53 @@ func (sm *SnowflakeManager) GetNode() *snowflake.Node {
 
 // open returns a newly initialized DB object.
 func open(opt Options) (*DB, error) {
-	db := &DB{
-		MaxFileID:               0,
-		opt:                     opt,
-		KeyCount:                0,
-		fm:                      NewFileManager(opt.RWMode, opt.MaxFdNumsInCache, opt.CleanFdsCacheThreshold, opt.SegmentSize),
-		writeCh:                 make(chan *request, KvWriteChCapacity),
-		hintKeyAndRAMIdxModeLru: utils.NewLruCache(opt.HintKeyAndRAMIdxCacheSize),
-		snowflakeMgr:            NewSnowflakeManager(opt.NodeNum),
+	// Resolve an atomically committed generation pointer before taking the
+	// directory lock or rebuilding indexes. A committed whole-generation
+	// switch stores its complete new generation under <Dir>/generations/<id>
+	// and records the pointer in generation_switch.json; an uncommitted
+	// (building or paused) switch leaves <Dir> itself as the only readable
+	// complete generation, so recovery always lands on the old generation.
+	baseDir := opt.Dir
+	resolved, err := resolveCommittedGenerationDir(opt.Dir)
+	if err != nil {
+		return nil, err
 	}
+	if resolved != "" {
+		opt.Dir = resolved
+	}
+
+	db := &DB{}
+	db.generationBaseDir = baseDir
+	if resolved != "" {
+		if m, err := loadGenerationManifest(baseDir); err == nil && m != nil && m.ActiveGeneration != "" {
+			id := m.ActiveGeneration
+			db.generationActiveID.Store(&id)
+		}
+	} else {
+		id := generationInitialID
+		db.generationActiveID.Store(&id)
+	}
+	if err := db.initEngine(opt); err != nil {
+		return nil, err
+	}
+
+	return db, nil
+}
+
+// initEngine constructs all live engine state for db rooted at opt.Dir. It is
+// used both by Open and by the in-process handoff that activates a committed
+// generation switch, after the previous engine components and file resources
+// have been shut down. The DB pointer (and every Tx referencing it) remains
+// valid across the handoff, so callers keep using the same *DB handle.
+func (db *DB) initEngine(opt Options) error {
+	db.opt = opt
+	db.MaxFileID = 0
+	db.KeyCount = 0
+	db.RecordCount = 0
+	db.fm = NewFileManager(opt.RWMode, opt.MaxFdNumsInCache, opt.CleanFdsCacheThreshold, opt.SegmentSize)
+	db.writeCh = make(chan *request, KvWriteChCapacity)
+	db.hintKeyAndRAMIdxModeLru = utils.NewLruCache(opt.HintKeyAndRAMIdxCacheSize)
+	db.snowflakeMgr = NewSnowflakeManager(opt.NodeNum)
 
 	db.ttlService = ttl.NewService(ttl.NewRealClock(), opt.TTLConfig, db.handleExpiredKeys)
 
@@ -119,15 +178,15 @@ func open(opt Options) (*DB, error) {
 
 	if ok := filesystem.PathIsExist(db.opt.Dir); !ok {
 		if err := os.MkdirAll(db.opt.Dir, os.ModePerm); err != nil {
-			return nil, err
+			return err
 		}
 	}
 
 	fileLock := flock.New(filepath.Join(opt.Dir, FLockName))
 	if ok, err := fileLock.TryLock(); err != nil {
-		return nil, err
+		return err
 	} else if !ok {
-		return nil, ErrDirLocked
+		return ErrDirLocked
 	}
 
 	db.flock = fileLock
@@ -136,15 +195,15 @@ func open(opt Options) (*DB, error) {
 		bm.syncEnable = opt.SyncEnable
 		db.bucketMgr = bm
 	} else {
-		return nil, err
+		return err
 	}
 
 	if err := db.rebuildBucketManager(); err != nil {
-		return nil, fmt.Errorf("db.rebuildBucketManager err:%s", err)
+		return fmt.Errorf("db.rebuildBucketManager err:%s", err)
 	}
 
 	if err := db.recoverMergeManifest(); err != nil {
-		return nil, fmt.Errorf("recover merge manifest: %w", err)
+		return fmt.Errorf("recover merge manifest: %w", err)
 	}
 
 	if err := db.buildIndexes(); err != nil {
@@ -160,7 +219,7 @@ func open(opt Options) (*DB, error) {
 		if db.bucketMgr != nil {
 			_ = db.bucketMgr.Close()
 		}
-		return nil, fmt.Errorf("db.buildIndexes error: %s", err)
+		return fmt.Errorf("db.buildIndexes error: %s", err)
 	}
 
 	if db.opt.EnableWatch {
@@ -181,20 +240,20 @@ func open(opt Options) (*DB, error) {
 	db.mergeWorker = newMergeWorker(db, db.statusMgr, mergeConfig)
 
 	if err := db.statusMgr.RegisterComponent("TransactionManager", db.transactionMgr); err != nil {
-		return nil, fmt.Errorf("failed to register TransactionManager: %w", err)
+		return fmt.Errorf("failed to register TransactionManager: %w", err)
 	}
 
 	if err := db.statusMgr.RegisterComponent("MergeWorker", db.mergeWorker); err != nil {
-		return nil, fmt.Errorf("failed to register MergeWorker: %w", err)
+		return fmt.Errorf("failed to register MergeWorker: %w", err)
 	}
 
 	if err := db.statusMgr.RegisterComponent("TTLService", db.ttlService); err != nil {
-		return nil, fmt.Errorf("failed to register TTLService: %w", err)
+		return fmt.Errorf("failed to register TTLService: %w", err)
 	}
 
 	if db.watchMgr != nil {
 		if err := db.statusMgr.RegisterComponent("WatchManager", db.watchMgr); err != nil {
-			return nil, fmt.Errorf("failed to register WatchManager: %w", err)
+			return fmt.Errorf("failed to register WatchManager: %w", err)
 		}
 	}
 
@@ -202,14 +261,14 @@ func open(opt Options) (*DB, error) {
 		if db.flock != nil && db.flock.Locked() {
 			_ = db.flock.Unlock()
 		}
-		return nil, fmt.Errorf("failed to start components: %w", err)
+		return fmt.Errorf("failed to start components: %w", err)
 	}
 
 	// Kick off doWrites goroutine so writes are processed asynchronously
 	db.statusMgr.Add(1)
 	go db.doWrites()
 
-	return db, nil
+	return nil
 }
 
 // Open returns a newly initialized DB object with Option.

@@ -80,6 +80,11 @@ func runTxnCallback(cb *txnCb) {
 // the current read/write transaction is completed.
 // All transactions must be closed by calling Commit() or Rollback() when done.
 func (db *DB) Begin(writable bool) (tx *Tx, err error) {
+	// While a committed generation switch is swapping the engine underneath
+	// the handle, fail fast instead of touching resources being torn down.
+	if db.generationSwitching.Load() {
+		return nil, ErrGenerationSwitchInProgress
+	}
 	// Use TransactionManager so we guard via db.mu when acquiring new transactions
 	return db.transactionMgr.BeginTx(writable, true)
 }
